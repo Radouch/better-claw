@@ -1302,9 +1302,94 @@ def admin_action(args) -> dict:
         return administrator_restore(args, account, receipt_path, SYSTEM_DIR / args.unit)
 
 
+def reconcile_active(state: Path, operation_id: str, revision: str, account, timeout: int) -> dict:
+    """Close one already-accepted legacy operation; never activate or restore."""
+    if not re.fullmatch(r"u-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", operation_id) or not SHA.fullmatch(revision):
+        fail("Reconciliation requires the exact operation ID and full revision.")
+    state = safe_path(state)
+    data = state.parent
+    if state.name != "deploy" or data.stat().st_uid != account.pw_uid:
+        fail("Expected the existing deploy state of the service owner.")
+    pointer = state / "upgrades/latest.json"
+    journal = state / "upgrades" / operation_id / "journal.json"
+    candidate = state / "releases" / revision
+    current = state / "current"
+    unit = "blackdogbot.service"
+    if not all(safe_path(p).is_file() and p.stat().st_uid == account.pw_uid
+               for p in (state / "upgrade.lock", state / "deploy.lock", state / "activation.lock")):
+        fail("Expected existing deployment locks owned by the service account.")
+    with (state / "upgrade.lock").open("rb") as upgrade_lock, (state / "deploy.lock").open("rb") as deploy_lock:
+        fcntl.flock(upgrade_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(deploy_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if read_json(pointer).get("operation") != str(journal):
+            fail("The selected operation does not match the reviewed journal.")
+        op = read_json(journal)
+        service = op.get("service", {})
+        if (op.get("formatVersion") != 1 or op.get("id") != operation_id
+                or op.get("state") != str(state) or op.get("dataDir") != str(data)
+                or op.get("revision") != revision or op.get("candidate") != str(candidate)
+                or op.get("guarded") is not True or service.get("scope") != "user"
+                or service.get("unit") != unit or service.get("uid") != account.pw_uid
+                or service.get("owner") != account.pw_name
+                or op.get("phase") != "recovery_required"
+                or op.get("deploymentStatus") != "activation_committed_unhealthy"):
+            fail("Not the exact guarded user deployment requiring legacy reconciliation.")
+        if (not current.is_symlink() or current.resolve(strict=True) != safe_path(candidate)
+                or (candidate / ".blackdog-build-tested").exists()
+                or safe_path(candidate / ".blackdog-release-tested").read_text().strip() != revision
+                or not safe_path(candidate / "dist/index.js").is_file()
+                or git_revision(candidate) != revision
+                or run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=candidate).stdout.strip()):
+            fail("The running release is not the unchanged, tested legacy candidate.")
+        supervisor = Path(account.pw_dir) / ".local/lib/blackdogbot/guarded-release.py"
+        guard_path = candidate / "scripts/guarded-release.py"
+        record = next((x for x in op.get("files", []) if x.get("path") == str(supervisor)), {})
+        guard_bytes = safe_path(guard_path).read_bytes()
+        if (digest(guard_bytes) != record.get("afterSha256")
+                or safe_path(supervisor).read_bytes() != guard_bytes):
+            fail("The installed supervisor does not match the recorded candidate.")
+        guard = load_guard(candidate)
+        with guard.activation_lock(data):
+            approval = guard.read_activation(data)
+            identity = guard.service_identity(unit)
+            if (not approval or approval.get("status") != "committed"
+                    or approval.get("candidatePath") != str(candidate) or approval.get("revision") != revision
+                    or not guard.activation_released(data, approval)
+                    or identity[0] != "active" or identity[1] <= 0):
+                fail("The candidate is not the running, accepted release.")
+            ready = guard.activation_ready(data, approval, unit, "active")
+            if not ready:
+                fail("The accepted candidate is not ready in the current invocation.")
+            guard.validate_service_data_directory(unit, identity[1], data)
+            runtime = guard.runtime_process_pid(identity[1])
+            if runtime != ready["pid"] or Path(f"/proc/{runtime}/cwd").resolve(strict=True) != candidate:
+                fail("The running process is not using the selected release.")
+            if not guard.health(unit, 0, 0, timeout=timeout):
+                fail("Current-invocation readiness did not pass; no changes made.")
+            if (read_json(pointer).get("operation") != str(journal) or read_json(journal) != op
+                    or not current.is_symlink() or current.resolve(strict=True) != candidate
+                    or guard.service_identity(unit) != identity or guard.read_activation(data) != approval
+                    or not guard.activation_released(data, approval)
+                    or guard.activation_ready(data, approval, unit, "active") != ready
+                    or (candidate / ".blackdog-build-tested").exists()
+                    or safe_path(guard_path).read_bytes() != guard_bytes
+                    or safe_path(supervisor).read_bytes() != guard_bytes):
+                fail("Operation, candidate, or running invocation changed during verification.")
+            detail = {"at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                      "previousPhase": op["phase"], "previousDeploymentStatus": op["deploymentStatus"],
+                      "invocationId": identity[2], "pid": ready["pid"], "activationNonce": approval["nonce"]}
+            updated = {**op, "phase": "healthy", "deploymentStatus": "healthy", "reconciledActive": detail}
+            try:
+                write_json(journal, updated)
+            except OSError:
+                fail("Could not confirm durable reconciliation. Inspect the selected journal before retrying.")
+            return updated
+
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Plan and apply a versioned BlackDogBot upgrade.")
-    result.add_argument("action", choices=["plan", "apply", "recover", "system-release", "system-restore"])
+    result.add_argument("action", choices=["plan", "apply", "recover", "reconcile-active", "system-release", "system-restore"])
     result.add_argument("--repo", type=Path)
     result.add_argument("--revision", help="Version tag or full commit SHA; default: latest published stable release")
     result.add_argument("--previous-revision", help="Reviewed full SHA of an unchanged direct-service checkout")
@@ -1312,6 +1397,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--unit")
     result.add_argument("--data-dir", type=Path)
     result.add_argument("--state", type=Path)
+    result.add_argument("--operation-id")
     result.add_argument("--runtime-cwd", type=Path)
     result.add_argument("--database-source", type=Path)
     result.add_argument("--import-legacy-tasks", action="store_true")
@@ -1381,6 +1467,17 @@ def main(argv: list[str] | None = None) -> int:
     if any([args.owner, args.fingerprint, args.candidate, args.baseline, args.start]):
         fail("Administrator options are only valid for system-release/system-restore.")
     account = pwd.getpwuid(os.geteuid())
+
+    if args.action == "reconcile-active":
+        if (not args.state or not args.operation_id or not args.revision or args.scope != "auto"
+                or any([args.repo, args.data_dir, args.unit, args.runtime_cwd, args.previous_revision,
+                        args.database_source, args.import_legacy_tasks])):
+            fail("Supply only --state, --operation-id, --revision and optionally --timeout.")
+        operation = reconcile_active(args.state, args.operation_id, args.revision, account, args.timeout)
+        print(json.dumps(public_operation(operation), indent=2))
+        return 0
+    if args.operation_id:
+        fail("--operation-id is only valid for reconcile-active.")
     pending = select_saved_operation(args, account)
     if pending and (pending["phase"] not in TERMINAL or args.action == "recover"):
         validate_resume_options(args, pending)
