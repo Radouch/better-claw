@@ -1339,7 +1339,7 @@ def reconcile_active(state: Path, operation_id: str, revision: str, account, tim
                 or safe_path(candidate / ".blackdog-release-tested").read_text().strip() != revision
                 or not safe_path(candidate / "dist/index.js").is_file()
                 or git_revision(candidate) != revision
-                or run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=candidate).stdout.strip()):
+                or run(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], cwd=candidate).stdout.strip()):
             fail("The running release is not the unchanged, tested legacy candidate.")
         supervisor = Path(account.pw_dir) / ".local/lib/blackdogbot/guarded-release.py"
         guard_path = candidate / "scripts/guarded-release.py"
@@ -1348,7 +1348,12 @@ def reconcile_active(state: Path, operation_id: str, revision: str, account, tim
         if (digest(guard_bytes) != record.get("afterSha256")
                 or safe_path(supervisor).read_bytes() != guard_bytes):
             fail("The installed supervisor does not match the recorded candidate.")
-        guard = load_guard(candidate)
+        original = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = True
+            guard = load_guard(candidate)
+        finally:
+            sys.dont_write_bytecode = original
         with guard.activation_lock(data):
             approval = guard.read_activation(data)
             identity = guard.service_identity(unit)
@@ -1375,6 +1380,9 @@ def reconcile_active(state: Path, operation_id: str, revision: str, account, tim
                     or safe_path(guard_path).read_bytes() != guard_bytes
                     or safe_path(supervisor).read_bytes() != guard_bytes):
                 fail("Operation, candidate, or running invocation changed during verification.")
+            guard.validate_service_data_directory(unit, identity[1], data)
+            if Path(f"/proc/{runtime}/cwd").resolve(strict=True) != candidate or guard.service_identity(unit) != identity:
+                fail("Runtime changed before reconciliation.")
             detail = {"at": dt.datetime.now(dt.timezone.utc).isoformat(),
                       "previousPhase": op["phase"], "previousDeploymentStatus": op["deploymentStatus"],
                       "invocationId": identity[2], "pid": ready["pid"], "activationNonce": approval["nonce"]}
